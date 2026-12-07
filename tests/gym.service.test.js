@@ -12,11 +12,16 @@ const {
   mergeBodyMetricsHistory,
   upgradeUntouchedLegacyDays,
   completeWorkoutSessionByUserId,
+  upsertGymProfileByUserId,
+  updateWorkoutSessionByUserId,
+  deleteWorkoutSessionByUserId,
 } = require('../src/services/gym.service');
 const {
   buildGymUserContextBlock,
   buildSystemInstruction,
   buildDeterministicCoachReply,
+  buildDeterministicCoachActions,
+  extractCoachReplyAndActions,
 } = require('../src/services/gym-ai.service');
 
 describe('gym.service & gym-ai.service pure helpers & v2 features', () => {
@@ -362,5 +367,108 @@ describe('gym.service & gym-ai.service pure helpers & v2 features', () => {
     });
     expect(maleFallback).toContain('10% mức tạ');
     expect(maleFallback).toContain('phở bò tái nạc');
+  });
+
+  it('enforces optimistic syncRevision 409 conflicts, tombstone deletions, and session edit/delete APIs', async () => {
+    const existingDoc = {
+      activeDayId: 'm_session_1',
+      syncRevision: 5,
+      workoutStreak: 2,
+      lastCompletedSessionDate: '2026-12-06',
+      exerciseLogs: [],
+      workoutHistory: [
+        {
+          id: 'wh_1',
+          dateKey: '2026-12-05',
+          gender: 'male',
+          dayId: 'm_session_1',
+          dayTitle: 'Buổi 1',
+          durationMinutes: 45,
+          totalVolumeKg: 3000,
+          completedExercisesCount: 5,
+          caloriesBurned: 280,
+          prCount: 0,
+          prHighlights: [],
+          createdAtMs: 1000,
+        },
+        {
+          id: 'wh_2',
+          dateKey: '2026-12-06',
+          gender: 'male',
+          dayId: 'm_session_2',
+          dayTitle: 'Buổi 2',
+          durationMinutes: 50,
+          totalVolumeKg: 3500,
+          completedExercisesCount: 5,
+          caloriesBurned: 300,
+          prCount: 0,
+          prHighlights: [],
+          createdAtMs: 2000,
+        },
+      ],
+      deletedWorkoutIds: [],
+      save: jest.fn().mockResolvedValue(true),
+    };
+    jest.spyOn(GymProfile, 'findOne').mockResolvedValue(existingDoc);
+
+    // Outdated client revision (3 < 5) triggers 409 SYNC_CONFLICT with current server snapshot
+    await expect(
+      upsertGymProfileByUserId('user_conflict', { expectedRevision: 3, clientUpdatedAt: 9999 })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'SYNC_CONFLICT' });
+
+    // Edit session updates fields and increments syncRevision
+    const edited = await updateWorkoutSessionByUserId('user_conflict', 'wh_2', {
+      dayTitle: 'Buổi 2 (Đã sửa)',
+      totalVolumeKg: 4200,
+      notes: 'Tập rất sung',
+    });
+    expect(edited.workoutHistory[1].dayTitle).toBe('Buổi 2 (Đã sửa)');
+    expect(edited.workoutHistory[1].totalVolumeKg).toBe(4200);
+    expect(edited.syncRevision).toBe(6);
+
+    // Delete session records tombstone & recomputes streak
+    const afterDelete = await deleteWorkoutSessionByUserId('user_conflict', 'wh_2');
+    expect(afterDelete.workoutHistory).toHaveLength(1);
+    expect(afterDelete.deletedWorkoutIds).toContain('wh_2');
+    expect(afterDelete.workoutStreak).toBe(1);
+  });
+
+  it('extracts and validates structured AI Coach actions while stripping raw action markers', () => {
+    const raw = [
+      'Hôm nay nên giảm nhẹ mức tạ để giữ khớp vai an toàn.',
+      '<<<KEYT_ACTIONS>>>',
+      JSON.stringify([
+        {
+          type: 'adjust_weight',
+          exerciseId: 'brtw_incline_chest_press',
+          weightKg: 27.5,
+          titleVi: 'Chỉnh tạ máy đẩy ngực trên về 27.5kg',
+          reasonVi: 'Giữ RIR 2 và bảo vệ vai trước',
+        },
+        {
+          type: 'adjust_weight',
+          exerciseId: 'hallucinated_fake_exercise',
+          weightKg: 999,
+          titleVi: 'Fake',
+          reasonVi: 'Should be rejected',
+        },
+      ]),
+      '<<<END_KEYT_ACTIONS>>>',
+    ].join('\n');
+
+    const { reply, actions } = extractCoachReplyAndActions(raw);
+    expect(reply).not.toContain('<<<KEYT_ACTIONS>>>');
+    expect(actions).toHaveLength(1);
+    expect(actions[0].exerciseId).toBe('brtw_incline_chest_press');
+    expect(actions[0].weightKg).toBe(27.5);
+
+    const deterministicActions = buildDeterministicCoachActions('Hôm nay hơi mệt quá', {
+      userProfile: { gender: 'male', maleEnergyLevel: 2 },
+      currentExerciseId: 'barbell_bench_press',
+      currentExerciseWeightKg: 60,
+    });
+    expect(deterministicActions).toHaveLength(1);
+    expect(deterministicActions[0].type).toBe('adjust_weight');
+    expect(deterministicActions[0].weightKg).toBeLessThan(60);
   });
 });

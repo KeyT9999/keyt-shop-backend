@@ -77,6 +77,152 @@ const GYM_CATALOG_SUMMARY = [
   'active_mobility_recovery (Giãn cơ mở khớp hông, vai & cột sống - Phục hồi linh hoạt)',
 ].join('\n- ');
 
+const VALID_CATALOG_IDS = new Set(
+  GYM_CATALOG_SUMMARY.split('\n- ')
+    .map((line) => line.split(' ')[0]?.trim())
+    .filter(Boolean)
+);
+
+const ALLOWED_ACTION_TYPES = new Set([
+  'adjust_weight',
+  'substitute_exercise',
+  'set_deload_mode',
+  'apply_recommended_split',
+]);
+
+/**
+ * Pure parser that extracts optional <<<KEYT_ACTIONS>>>[...]<<<END_KEYT_ACTIONS>>> blocks
+ * from LLM output, validates exercise IDs & numeric bounds, and strips the raw tag from prose.
+ */
+function extractCoachReplyAndActions(rawContent = '') {
+  const text = String(rawContent || '').trim();
+  const match = text.match(/<<<KEYT_ACTIONS>>>([\s\S]*?)<<<END_KEYT_ACTIONS>>>/);
+  if (!match) {
+    return { reply: text, actions: [] };
+  }
+
+  const reply = text.replace(match[0], '').trim();
+  const actions = [];
+
+  try {
+    const parsed = JSON.parse(match[1].trim());
+    if (Array.isArray(parsed)) {
+      parsed.slice(0, 3).forEach((item, idx) => {
+        if (!item || typeof item !== 'object' || !ALLOWED_ACTION_TYPES.has(item.type)) return;
+        const titleVi = String(item.titleVi || '').trim().slice(0, 90);
+        const reasonVi = String(item.reasonVi || '').trim().slice(0, 180);
+        if (!titleVi) return;
+
+        if (item.type === 'adjust_weight') {
+          const exId = String(item.exerciseId || '').trim();
+          const weightKg = Number(item.weightKg);
+          if (!VALID_CATALOG_IDS.has(exId) || !Number.isFinite(weightKg) || weightKg < 0 || weightKg > 500) return;
+          actions.push({
+            id: `act_${Date.now()}_${idx}`,
+            type: 'adjust_weight',
+            exerciseId: exId,
+            weightKg: Math.round(weightKg * 2) / 2,
+            titleVi,
+            reasonVi,
+          });
+        } else if (item.type === 'substitute_exercise') {
+          const fromId = String(item.fromExerciseId || '').trim();
+          const toId = String(item.toExerciseId || '').trim();
+          if (!VALID_CATALOG_IDS.has(fromId) || !VALID_CATALOG_IDS.has(toId) || fromId === toId) return;
+          actions.push({
+            id: `act_${Date.now()}_${idx}`,
+            type: 'substitute_exercise',
+            fromExerciseId: fromId,
+            toExerciseId: toId,
+            titleVi,
+            reasonVi,
+          });
+        } else if (item.type === 'set_deload_mode') {
+          actions.push({
+            id: `act_${Date.now()}_${idx}`,
+            type: 'set_deload_mode',
+            enabled: item.enabled !== false,
+            titleVi,
+            reasonVi,
+          });
+        } else if (item.type === 'apply_recommended_split') {
+          actions.push({
+            id: `act_${Date.now()}_${idx}`,
+            type: 'apply_recommended_split',
+            titleVi,
+            reasonVi,
+          });
+        }
+      });
+    }
+  } catch {
+    // Ignore malformed action JSON cleanly while preserving readable reply
+  }
+
+  return { reply: reply || text, actions };
+}
+
+function buildDeterministicCoachActions(question = '', snapshot = {}) {
+  const actions = [];
+  const profile = snapshot.userProfile || {};
+  const cycle = snapshot.cycleTracking || {};
+  const isMale = profile.gender === 'male';
+  const energy = isMale
+    ? Number(profile.maleEnergyLevel || cycle.todayEnergyLevel) || 4
+    : Number(cycle.todayEnergyLevel) || 4;
+  const phaseKey = snapshot.resolvedCyclePhase || cycle.manualPhaseOverride || 'follicular';
+  const currentExId = String(snapshot.currentExerciseId || '').trim();
+  const currentWeight = Number(snapshot.currentExerciseWeightKg) || 0;
+  const qLower = String(question || '').toLowerCase();
+
+  if (
+    (energy <= 2 || (!isMale && phaseKey === 'menstrual') || /mệt|deload|đau|nhẹ/i.test(qLower)) &&
+    VALID_CATALOG_IDS.has(currentExId) &&
+    currentWeight >= 5
+  ) {
+    const multiplier = isMale ? 0.9 : 0.82;
+    const deloadKg = Math.max(2, Math.round((currentWeight * multiplier) / 2.5) * 2.5);
+    if (deloadKg < currentWeight) {
+      actions.push({
+        id: `act_deload_${currentExId}`,
+        type: 'adjust_weight',
+        exerciseId: currentExId,
+        weightKg: deloadKg,
+        titleVi: `Giảm tải bài đang xem xuống ${deloadKg}kg`,
+        reasonVi: isMale
+          ? 'Điều tiết -10% mức tạ để bảo vệ khớp khi năng lượng thấp.'
+          : 'Áp dụng Deload êm ái phù hợp thể trạng & chu kỳ hôm nay.',
+      });
+    }
+  }
+
+  if (
+    /đổi bài|bận máy|đau vai|đau lưng/i.test(qLower) &&
+    VALID_CATALOG_IDS.has(currentExId)
+  ) {
+    const safeSwap =
+      currentExId === 'barbell_squat'
+        ? 'leg_press_45'
+        : currentExId === 'barbell_bench_press'
+          ? 'brtw_incline_chest_press'
+          : currentExId === 'romanian_deadlift'
+            ? 'seated_leg_curl'
+            : null;
+    if (safeSwap && VALID_CATALOG_IDS.has(safeSwap)) {
+      actions.push({
+        id: `act_swap_${currentExId}_${safeSwap}`,
+        type: 'substitute_exercise',
+        fromExerciseId: currentExId,
+        toExerciseId: safeSwap,
+        titleVi: 'Đổi sang máy dẫn hướng an toàn khớp',
+        reasonVi: 'Giữ nguyên nhóm cơ mục tiêu nhưng giảm áp lực lên khớp vai / lưng dưới.',
+      });
+    }
+  }
+
+  return actions.slice(0, 2);
+}
+
 function getAiProviders() {
   const providers = [];
 
@@ -209,6 +355,12 @@ function buildGymUserContextBlock(snapshot = {}) {
     `- Mức tạ & nấc ghế đã ghi nhận: ${logsSummary}`,
     prSummary ? `- Kỷ lục cá nhân (PR / 1RM): ${prSummary}` : null,
     recentWorkoutSummary ? `- Buổi tập gần nhất: ${recentWorkoutSummary}` : null,
+    snapshot.muscleRecoverySummary
+      ? `- Tình trạng phục hồi nhóm cơ (24-72h): ${String(snapshot.muscleRecoverySummary).slice(0, 260)}`
+      : null,
+    snapshot.recentRirSummary
+      ? `- Độ gắng sức trung bình gần đây (RIR/RPE): ${String(snapshot.recentRirSummary).slice(0, 160)}`
+      : null,
   ]
     .filter(Boolean)
     .join('\n');
@@ -217,6 +369,12 @@ function buildGymUserContextBlock(snapshot = {}) {
 function buildSystemInstruction(snapshot = {}) {
   const isMale = snapshot?.userProfile?.gender === 'male';
   const uiRule = 'Nếu hỏi thao tác trên web, đừng đoán tên nút, cách bấm hoặc số giây hiển thị khi chưa có thông tin xác thực. Phân biệt thời gian nghỉ khuyến nghị với cài đặt trên giao diện.';
+  const actionRule = [
+    '7. TÙY CHỌN HÀNH ĐỘNG CÓ CẤU TRÚC (chỉ thêm khi bạn thực sự đề xuất thay đổi mức tạ hoặc đổi bài cụ thể):',
+    'Ở cuối câu trả lời, có thể gắn thêm tối đa 2 hành động để học viên bấm duyệt (không bắt buộc):',
+    '<<<KEYT_ACTIONS>>>[{"type":"adjust_weight","exerciseId":"<ma_bai_trong_danh_sach>","weightKg":30,"titleVi":"Chỉnh tạ lên 30kg","reasonVi":"Lý do ngắn"}]<<<END_KEYT_ACTIONS>>>',
+    'Hoặc {"type":"substitute_exercise","fromExerciseId":"<ma_cu>","toExerciseId":"<ma_moi>","titleVi":"Đổi sang máy ...","reasonVi":"Lý do ngắn"}. Chỉ dùng đúng mã bài có trong danh sách.',
+  ].join('\n');
   if (isMale) {
     return [
       `Bạn là **KeyT Gym AI Coach (Phái Mạnh)** — Huấn luyện viên cá nhân AI chuyên sâu về Thể hình Nam (Ngực dày vuông, Vai 3D, Lưng xô V-Taper, Siết cơ bụng 6 múi, Tăng cân Bulking) và Dinh dưỡng thực chiến tại phòng máy BRTW & Impulse.`,
@@ -229,6 +387,7 @@ function buildSystemInstruction(snapshot = {}) {
       `5. Trình bày ngắn gọn, súc tích (110–190 từ), chia gạch đầu dòng rõ ràng, dễ đọc nhanh giữa giờ nghỉ hiệp.`,
       uiRule,
       `6. Danh sách mã bài tập & máy có sẵn tại phòng:\n- ${GYM_CATALOG_SUMMARY}`,
+      actionRule,
     ].join('\n');
   }
 
@@ -243,6 +402,7 @@ function buildSystemInstruction(snapshot = {}) {
     `5. Trình bày ngắn gọn, súc tích (110–190 từ), chia gạch đầu dòng rõ ràng, dễ đọc ngay trên màn hình điện thoại.`,
     uiRule,
     `6. Danh sách mã bài tập & máy có sẵn tại phòng:\n- ${GYM_CATALOG_SUMMARY}`,
+    actionRule,
   ].join('\n');
 }
 
@@ -357,8 +517,14 @@ async function askGymAiCoach({ question, history = [], userSnapshot = {} }) {
       const data = await response.json();
       const content = data?.choices?.[0]?.message?.content;
       if (typeof content === 'string' && content.trim()) {
+        const parsed = extractCoachReplyAndActions(content);
+        const fallbackActions =
+          parsed.actions.length > 0
+            ? parsed.actions
+            : buildDeterministicCoachActions(cleanQuestion, userSnapshot);
         return {
-          reply: content.trim(),
+          reply: parsed.reply,
+          actions: fallbackActions,
           provider: provider.name,
           model: provider.model,
         };
@@ -371,8 +537,9 @@ async function askGymAiCoach({ question, history = [], userSnapshot = {} }) {
   // Graceful rule-based fallback so user never gets a 502 error at the gym
   return {
     reply: buildDeterministicCoachReply(cleanQuestion, userSnapshot),
+    actions: buildDeterministicCoachActions(cleanQuestion, userSnapshot),
     provider: 'KeyT Smart Engine',
-    model: 'cycle-aware-v2',
+    model: 'cycle-aware-v3',
   };
 }
 
@@ -380,5 +547,7 @@ module.exports = {
   buildGymUserContextBlock,
   buildSystemInstruction,
   buildDeterministicCoachReply,
+  buildDeterministicCoachActions,
+  extractCoachReplyAndActions,
   askGymAiCoach,
 };

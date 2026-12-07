@@ -3,11 +3,19 @@ const GymProfile = require('../models/gym-profile.model');
 const MAX_SPLIT_DAYS = 10;
 const MAX_EXERCISES_PER_DAY = 20;
 const MAX_EXERCISE_LOGS = 100;
-const MAX_SETS_PER_EXERCISE = 10;
+const MAX_SETS_PER_EXERCISE = 12;
 const MAX_RESTRICTIONS = 40;
 const MAX_CHAT_HISTORY = 20;
-const MAX_WORKOUT_HISTORY = 60;
-const MAX_BODY_METRICS_HISTORY = 24;
+const MAX_WORKOUT_HISTORY = 90;
+const MAX_BODY_METRICS_HISTORY = 36;
+const MAX_ONERM_POINTS = 20;
+const MAX_SESSION_EXERCISES = 15;
+const MAX_DELETED_WORKOUT_IDS = 90;
+
+const VALID_SET_TYPES = new Set(['normal', 'warmup', 'dropset', 'superset']);
+const VALID_EFFORT_SCALES = new Set(['rir', 'rpe', 'off']);
+const VALID_PROGRESSION_MODES = new Set(['double', 'linear']);
+const VALID_SCHEDULE_MODES = new Set(['rotation', 'weekday']);
 
 const VALID_GENDERS = new Set(['male', 'female']);
 const VALID_PRIMARY_GOALS = new Set([
@@ -146,13 +154,120 @@ function sanitizeAiChatHistory(rawList = []) {
 
 function sanitizeSetDetails(rawSets = []) {
   if (!Array.isArray(rawSets)) return [];
-  return rawSets.slice(0, MAX_SETS_PER_EXERCISE).map((item, idx) => ({
-    setNumber: clampNumber(item?.setNumber, 0, 12, idx + 1),
-    weightKg: clampNumber(item?.weightKg, 0, 1000, 0),
-    reps: clampNumber(item?.reps, 0, 200, 10),
-    isWarmup: Boolean(item?.isWarmup),
-    completed: Boolean(item?.completed),
-  }));
+  return rawSets.slice(0, MAX_SETS_PER_EXERCISE).map((item, idx) => {
+    const isWarmup = Boolean(item?.isWarmup || item?.setType === 'warmup');
+    const setType = VALID_SET_TYPES.has(item?.setType)
+      ? item.setType
+      : isWarmup
+        ? 'warmup'
+        : 'normal';
+    const rirRaw = item?.rir;
+    const rir =
+      rirRaw === null || rirRaw === undefined || rirRaw === ''
+        ? undefined
+        : clampNumber(Math.round(Number(rirRaw)), 0, 4, undefined);
+    const supersetGroup =
+      typeof item?.supersetGroup === 'string' && item.supersetGroup.trim()
+        ? item.supersetGroup.trim().slice(0, 8)
+        : undefined;
+    const durationSeconds =
+      item?.durationSeconds === null || item?.durationSeconds === undefined
+        ? undefined
+        : clampNumber(Math.round(Number(item.durationSeconds)), 0, 3600, undefined);
+
+    return {
+      setNumber: clampNumber(item?.setNumber, 0, 12, idx + 1),
+      weightKg: clampNumber(item?.weightKg, 0, 1000, 0),
+      reps: clampNumber(item?.reps, 0, 200, 10),
+      isWarmup,
+      setType,
+      ...(rir !== undefined ? { rir } : {}),
+      ...(supersetGroup ? { supersetGroup } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      completed: Boolean(item?.completed),
+    };
+  });
+}
+
+function sanitizeOneRmHistory(rawList = []) {
+  if (!Array.isArray(rawList)) return [];
+  const byDate = new Map();
+  for (const item of rawList) {
+    if (!item || typeof item.dateKey !== 'string' || !item.dateKey.trim()) continue;
+    const dateKey = item.dateKey.trim().slice(0, 20);
+    const est1RM = clampNumber(item.est1RM, 0, 1500, 0);
+    if (est1RM <= 0) continue;
+    const prev = byDate.get(dateKey);
+    if (!prev || est1RM >= prev.est1RM) {
+      byDate.set(dateKey, {
+        dateKey,
+        est1RM: Number(est1RM.toFixed(1)),
+        weightKg: clampNumber(item.weightKg, 0, 1000, 0),
+        reps: clampNumber(item.reps, 1, 200, 10),
+      });
+    }
+  }
+  return Array.from(byDate.values())
+    .sort((a, b) => a.dateKey.localeCompare(b.dateKey))
+    .slice(-MAX_ONERM_POINTS);
+}
+
+function sanitizeGymPreferences(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const defaultPlates = [20, 10, 5, 2.5, 1.25];
+  const rawPlates = Array.isArray(src.availablePlatesKg)
+    ? Array.from(
+        new Set(
+          src.availablePlatesKg
+            .map((v) => Number(v))
+            .filter((v) => Number.isFinite(v) && v >= 0.5 && v <= 50)
+        )
+      )
+        .sort((a, b) => b - a)
+        .slice(0, 10)
+    : [];
+
+  return {
+    effortScale: VALID_EFFORT_SCALES.has(src.effortScale) ? src.effortScale : 'rir',
+    progressionMode: VALID_PROGRESSION_MODES.has(src.progressionMode)
+      ? src.progressionMode
+      : 'double',
+    scheduleMode: VALID_SCHEDULE_MODES.has(src.scheduleMode)
+      ? src.scheduleMode
+      : 'rotation',
+    barWeightKg: clampNumber(src.barWeightKg, 0, 40, 20),
+    availablePlatesKg: rawPlates.length > 0 ? rawPlates : defaultPlates,
+    restFlashEnabled: typeof src.restFlashEnabled === 'boolean' ? src.restFlashEnabled : true,
+    autoWakeLock: Boolean(src.autoWakeLock),
+    warmupRampEnabled: typeof src.warmupRampEnabled === 'boolean' ? src.warmupRampEnabled : true,
+    updatedAtMs: Number(src.updatedAtMs) || 0,
+  };
+}
+
+function sanitizeDeletedWorkoutIds(existingIds = [], incomingIds = []) {
+  const merged = new Set();
+  for (const id of [...(Array.isArray(existingIds) ? existingIds : []), ...(Array.isArray(incomingIds) ? incomingIds : [])]) {
+    if (typeof id === 'string' && id.trim()) {
+      merged.add(id.trim().slice(0, 64));
+    }
+  }
+  return Array.from(merged).slice(-MAX_DELETED_WORKOUT_IDS);
+}
+
+function sanitizeSessionExercises(rawList = []) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((item) => item && typeof item.exerciseId === 'string' && item.exerciseId.trim())
+    .slice(0, MAX_SESSION_EXERCISES)
+    .map((item) => ({
+      exerciseId: item.exerciseId.trim().slice(0, 64),
+      vietnameseName:
+        typeof item.vietnameseName === 'string'
+          ? item.vietnameseName.trim().slice(0, 100)
+          : undefined,
+      sets: sanitizeSetDetails(item.sets),
+      volumeKg: Number(clampNumber(item.volumeKg, 0, 500000, 0).toFixed(2)),
+    }));
 }
 
 function mergeWorkoutSetDrafts(existing = [], incoming = [], history = [], currentDate = '') {
@@ -348,6 +463,20 @@ function normalizeLogRecord(item, fallbackPrev = null) {
     maxSet1RM
   );
 
+  const lastSessionSets = Array.isArray(item.lastSessionSets) && item.lastSessionSets.length > 0
+    ? sanitizeSetDetails(item.lastSessionSets)
+    : sanitizeSetDetails(fallbackPrev?.lastSessionSets || []);
+  const stalledSessionsCount = clampNumber(
+    item.stalledSessionsCount ?? fallbackPrev?.stalledSessionsCount,
+    0,
+    20,
+    0
+  );
+  const oneRmHistory = sanitizeOneRmHistory([
+    ...(Array.isArray(fallbackPrev?.oneRmHistory) ? fallbackPrev.oneRmHistory : []),
+    ...(Array.isArray(item.oneRmHistory) ? item.oneRmHistory : []),
+  ]);
+
   return {
     exerciseId: key,
     weightKg,
@@ -360,6 +489,9 @@ function normalizeLogRecord(item, fallbackPrev = null) {
     setsCompletedToday,
     setsCompletedDateKey,
     setsDetail,
+    lastSessionSets,
+    stalledSessionsCount,
+    oneRmHistory,
     updatedAtMs: Number(item.updatedAtMs) || 0,
   };
 }
@@ -425,6 +557,10 @@ function sanitizeWorkoutHistoryEntry(raw, idx = 0) {
         .slice(0, 10)
     : [];
 
+  const exercises = sanitizeSessionExercises(raw.exercises);
+  const notes = typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 300) : '';
+  const updatedAtMs = Number(raw.updatedAtMs) || createdAtMs;
+
   return {
     id,
     dateKey,
@@ -441,19 +577,25 @@ function sanitizeWorkoutHistoryEntry(raw, idx = 0) {
     caloriesBurned: raw.status === 'partial' ? 0 : Math.round(clampNumber(raw.caloriesBurned, 0, 5000, 0)),
     prCount: clampNumber(raw.prCount, 0, 30, prHighlights.length),
     prHighlights,
+    ...(exercises.length > 0 ? { exercises } : {}),
+    ...(notes ? { notes } : {}),
+    updatedAtMs,
     createdAtMs,
   };
 }
 
-function mergeWorkoutHistory(existingList = [], incomingList = []) {
+function mergeWorkoutHistory(existingList = [], incomingList = [], deletedIds = []) {
+  const deletedSet = new Set(Array.isArray(deletedIds) ? deletedIds : []);
   const map = new Map();
   const ingest = (list) => {
     if (!Array.isArray(list)) return;
     list.forEach((raw, idx) => {
       const entry = sanitizeWorkoutHistoryEntry(raw, idx);
-      if (!entry) return;
+      if (!entry || deletedSet.has(entry.id)) return;
       const prev = map.get(entry.id);
-      if (!prev || entry.createdAtMs >= prev.createdAtMs) {
+      const entryStamp = entry.updatedAtMs || entry.createdAtMs;
+      const prevStamp = prev ? (prev.updatedAtMs || prev.createdAtMs) : -1;
+      if (!prev || entryStamp >= prevStamp) {
         map.set(entry.id, entry);
       }
     });
@@ -549,6 +691,9 @@ function serializeGymProfile(doc) {
     cycleTracking: sanitizeCycleTracking(doc.cycleTracking),
     exerciseRestrictions: doc.exerciseRestrictions || [],
     aiChatHistory: doc.aiChatHistory || [],
+    gymPreferences: sanitizeGymPreferences(doc.gymPreferences),
+    deletedWorkoutIds: Array.isArray(doc.deletedWorkoutIds) ? doc.deletedWorkoutIds : [],
+    syncRevision: Number(doc.syncRevision) || 1,
     clientUpdatedAt: doc.clientUpdatedAt || 0,
     updatedAt: doc.updatedAt,
   };
@@ -590,13 +735,35 @@ async function mergeAndSaveGymProfile(userId, payload) {
   const existing = await GymProfile.findOne({ userId });
   const incomingTs = Number(payload.clientUpdatedAt) || Date.now();
 
+  // Optimistic revision check for multi-device 409 conflict-retry sync
+  const serverRev = Number(existing?.syncRevision) || 1;
+  if (
+    existing &&
+    typeof payload.expectedRevision === 'number' &&
+    Number.isFinite(payload.expectedRevision) &&
+    payload.expectedRevision > 0 &&
+    payload.expectedRevision < serverRev
+  ) {
+    const conflictErr = new Error('Dữ liệu lịch tập đã được cập nhật trên thiết bị khác.');
+    conflictErr.statusCode = 409;
+    conflictErr.code = 'SYNC_CONFLICT';
+    conflictErr.serverProfile = serializeGymProfile(existing);
+    throw conflictErr;
+  }
+
+  const mergedDeletedIds = sanitizeDeletedWorkoutIds(
+    existing ? existing.deletedWorkoutIds : [],
+    payload.deletedWorkoutIds
+  );
+
   const mergedLogs = mergeExerciseLogs(
     existing ? existing.exerciseLogs : [],
     payload.exerciseLogs
   );
   const mergedWorkoutHistory = mergeWorkoutHistory(
     existing ? existing.workoutHistory : [],
-    payload.workoutHistory
+    payload.workoutHistory,
+    mergedDeletedIds
   );
   const mergedBodyMetrics = mergeBodyMetricsHistory(
     existing ? existing.bodyMetricsHistory : [],
@@ -633,6 +800,9 @@ async function mergeAndSaveGymProfile(userId, payload) {
       cycleTracking: sanitizeCycleTracking(payload.cycleTracking),
       exerciseRestrictions: sanitizeExerciseRestrictions(payload.exerciseRestrictions),
       aiChatHistory: sanitizeAiChatHistory(payload.aiChatHistory),
+      gymPreferences: sanitizeGymPreferences(payload.gymPreferences),
+      deletedWorkoutIds: mergedDeletedIds,
+      syncRevision: 1,
       clientUpdatedAt: incomingTs,
     });
     return serializeGymProfile(created);
@@ -642,8 +812,9 @@ async function mergeAndSaveGymProfile(userId, payload) {
   existing.workoutHistory = mergedWorkoutHistory;
   existing.workoutSetDrafts = mergedDrafts;
   existing.bodyMetricsHistory = mergedBodyMetrics;
+  existing.deletedWorkoutIds = mergedDeletedIds;
 
-  // Sub-document timestamp-aware merging for userProfile & cycleTracking
+  // Sub-document timestamp-aware merging for userProfile, cycleTracking & gymPreferences
   if (payload.userProfile && typeof payload.userProfile === 'object') {
     const nextProfile = sanitizeFemaleBodyProfile(payload.userProfile);
     const prevProfileTs = Number(existing.userProfile?.updatedAtMs) || 0;
@@ -657,6 +828,14 @@ async function mergeAndSaveGymProfile(userId, payload) {
     const prevCycleTs = Number(existing.cycleTracking?.updatedAtMs) || 0;
     if ((nextCycle.updatedAtMs || incomingTs) >= prevCycleTs || isNewerSessionState) {
       existing.cycleTracking = nextCycle;
+    }
+  }
+
+  if (payload.gymPreferences && typeof payload.gymPreferences === 'object') {
+    const nextPrefs = sanitizeGymPreferences(payload.gymPreferences);
+    const prevPrefsTs = Number(existing.gymPreferences?.updatedAtMs) || 0;
+    if ((nextPrefs.updatedAtMs || incomingTs) >= prevPrefsTs || isNewerSessionState) {
+      existing.gymPreferences = nextPrefs;
     }
   }
 
@@ -706,6 +885,7 @@ async function mergeAndSaveGymProfile(userId, payload) {
     existing.clientUpdatedAt = incomingTs;
   }
 
+  existing.syncRevision = serverRev + 1;
   await existing.save();
   return serializeGymProfile(existing);
 }
@@ -784,6 +964,9 @@ async function recordWorkoutSession(userId, sessionPayload) {
     caloriesBurned: sessionPayload.caloriesBurned ?? 260,
     prCount: Math.max(Number(sessionPayload.prCount) || 0, combinedHighlights.length),
     prHighlights: combinedHighlights,
+    exercises: sessionPayload.exercises,
+    notes: sessionPayload.notes,
+    updatedAtMs: createdAtMs,
     createdAtMs,
   });
 
@@ -809,7 +992,11 @@ async function recordWorkoutSession(userId, sessionPayload) {
     });
   } else {
     doc.exerciseLogs = mergedLogs;
-    doc.workoutHistory = mergeWorkoutHistory(doc.workoutHistory, sessionEntry ? [sessionEntry] : []);
+    doc.workoutHistory = mergeWorkoutHistory(
+      doc.workoutHistory,
+      sessionEntry ? [sessionEntry] : [],
+      doc.deletedWorkoutIds
+    );
     if (doc.workoutSetDrafts) {
       doc.workoutSetDrafts = mergeWorkoutSetDrafts(
         doc.workoutSetDrafts, [], doc.workoutHistory, isOlderSession ? doc.sessionDateKey : dateKey
@@ -824,6 +1011,7 @@ async function recordWorkoutSession(userId, sessionPayload) {
       if (gender === 'male') doc.activeMaleDayId = nextDayId;
       else doc.activeFemaleDayId = nextDayId;
     }
+    doc.syncRevision = (Number(doc.syncRevision) || 1) + 1;
     doc.clientUpdatedAt = Math.max(createdAtMs, (doc.clientUpdatedAt || 0) + 1);
     await doc.save();
   }
@@ -835,14 +1023,92 @@ async function recordWorkoutSession(userId, sessionPayload) {
   };
 }
 
+/**
+ * Recompute streak cleanly from sorted completed workout sessions after an edit/delete.
+ */
+function recomputeStreakFromHistory(history = []) {
+  const completedDates = Array.from(
+    new Set(
+      (history || [])
+        .filter((item) => item && item.status !== 'partial' && item.dateKey)
+        .map((item) => item.dateKey)
+    )
+  ).sort();
+  if (completedDates.length === 0) {
+    return { workoutStreak: 0, lastCompletedSessionDate: '' };
+  }
+  let streak = 0;
+  let prevDate = '';
+  for (const dateKey of completedDates) {
+    streak = computeSmartWorkoutStreak(streak, prevDate, dateKey);
+    prevDate = dateKey;
+  }
+  return { workoutStreak: streak, lastCompletedSessionDate: prevDate };
+}
+
+async function updateWorkoutSessionByUserId(userId, sessionId, patch = {}) {
+  return retryGymProfileWrite(async () => {
+    const doc = await GymProfile.findOne({ userId });
+    if (!doc) return null;
+    const cleanId = String(sessionId || '').trim().slice(0, 64);
+    const idx = (doc.workoutHistory || []).findIndex((item) => item.id === cleanId);
+    if (idx < 0) return null;
+
+    const current = doc.workoutHistory[idx];
+    const nowMs = Date.now();
+    const updated = sanitizeWorkoutHistoryEntry({
+      ...(current.toObject ? current.toObject() : current),
+      ...(typeof patch.dayTitle === 'string' && patch.dayTitle.trim() ? { dayTitle: patch.dayTitle } : {}),
+      ...(typeof patch.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(patch.dateKey) ? { dateKey: patch.dateKey } : {}),
+      ...(patch.durationMinutes !== undefined ? { durationMinutes: patch.durationMinutes } : {}),
+      ...(patch.totalVolumeKg !== undefined ? { totalVolumeKg: patch.totalVolumeKg } : {}),
+      ...(typeof patch.notes === 'string' ? { notes: patch.notes } : {}),
+      updatedAtMs: nowMs,
+    });
+    if (!updated) return null;
+
+    doc.workoutHistory[idx] = updated;
+    const { workoutStreak, lastCompletedSessionDate } = recomputeStreakFromHistory(doc.workoutHistory);
+    doc.workoutStreak = workoutStreak;
+    doc.lastCompletedSessionDate = lastCompletedSessionDate;
+    doc.syncRevision = (Number(doc.syncRevision) || 1) + 1;
+    doc.clientUpdatedAt = Math.max(nowMs, (doc.clientUpdatedAt || 0) + 1);
+    await doc.save();
+    return serializeGymProfile(doc);
+  });
+}
+
+async function deleteWorkoutSessionByUserId(userId, sessionId) {
+  return retryGymProfileWrite(async () => {
+    const doc = await GymProfile.findOne({ userId });
+    if (!doc) return null;
+    const cleanId = String(sessionId || '').trim().slice(0, 64);
+    if (!cleanId) return null;
+
+    const nowMs = Date.now();
+    doc.deletedWorkoutIds = sanitizeDeletedWorkoutIds(doc.deletedWorkoutIds, [cleanId]);
+    doc.workoutHistory = (doc.workoutHistory || []).filter((item) => item.id !== cleanId);
+    const { workoutStreak, lastCompletedSessionDate } = recomputeStreakFromHistory(doc.workoutHistory);
+    doc.workoutStreak = workoutStreak;
+    doc.lastCompletedSessionDate = lastCompletedSessionDate;
+    doc.syncRevision = (Number(doc.syncRevision) || 1) + 1;
+    doc.clientUpdatedAt = Math.max(nowMs, (doc.clientUpdatedAt || 0) + 1);
+    await doc.save();
+    return serializeGymProfile(doc);
+  });
+}
+
 module.exports = {
   computeEstimated1RM,
   computeSmartWorkoutStreak,
+  recomputeStreakFromHistory,
   sanitizeCustomDays,
   sanitizeFemaleBodyProfile,
   sanitizeCycleTracking,
   sanitizeExerciseRestrictions,
   sanitizeAiChatHistory,
+  sanitizeGymPreferences,
+  sanitizeDeletedWorkoutIds,
   mergeExerciseLogs,
   mergeWorkoutHistory,
   mergeBodyMetricsHistory,
@@ -850,4 +1116,6 @@ module.exports = {
   getGymProfileByUserId,
   upsertGymProfileByUserId,
   completeWorkoutSessionByUserId,
+  updateWorkoutSessionByUserId,
+  deleteWorkoutSessionByUserId,
 };

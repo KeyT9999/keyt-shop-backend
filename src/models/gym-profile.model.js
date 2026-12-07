@@ -28,7 +28,50 @@ const setDetailItemSchema = new mongoose.Schema(
     weightKg: { type: Number, default: 0, min: 0, max: 1000 },
     reps: { type: Number, default: 10, min: 0, max: 200 },
     isWarmup: { type: Boolean, default: false },
+    setType: {
+      type: String,
+      enum: ['normal', 'warmup', 'dropset', 'superset'],
+      default: 'normal',
+    },
+    rir: { type: Number, min: 0, max: 4 },
+    supersetGroup: { type: String, trim: true, maxlength: 8 },
+    durationSeconds: { type: Number, min: 0, max: 3600 },
     completed: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
+const oneRmPointSchema = new mongoose.Schema(
+  {
+    dateKey: { type: String, required: true, trim: true, maxlength: 20 },
+    est1RM: { type: Number, required: true, min: 0, max: 1500 },
+    weightKg: { type: Number, default: 0, min: 0, max: 1000 },
+    reps: { type: Number, default: 10, min: 0, max: 200 },
+  },
+  { _id: false }
+);
+
+const sessionExerciseRecordSchema = new mongoose.Schema(
+  {
+    exerciseId: { type: String, required: true, trim: true, maxlength: 64 },
+    vietnameseName: { type: String, trim: true, maxlength: 100 },
+    sets: { type: [setDetailItemSchema], default: [] },
+    volumeKg: { type: Number, default: 0, min: 0, max: 500000 },
+  },
+  { _id: false }
+);
+
+const gymPreferencesSchema = new mongoose.Schema(
+  {
+    effortScale: { type: String, enum: ['rir', 'rpe', 'off'], default: 'rir' },
+    progressionMode: { type: String, enum: ['double', 'linear'], default: 'double' },
+    scheduleMode: { type: String, enum: ['rotation', 'weekday'], default: 'rotation' },
+    barWeightKg: { type: Number, default: 20, min: 0, max: 40 },
+    availablePlatesKg: { type: [Number], default: [20, 10, 5, 2.5, 1.25] },
+    restFlashEnabled: { type: Boolean, default: true },
+    autoWakeLock: { type: Boolean, default: false },
+    warmupRampEnabled: { type: Boolean, default: true },
+    updatedAtMs: { type: Number, default: 0 },
   },
   { _id: false }
 );
@@ -60,6 +103,9 @@ const exerciseLogItemSchema = new mongoose.Schema(
     setsCompletedToday: { type: [Number], default: [] },
     setsCompletedDateKey: { type: String, default: '', trim: true, maxlength: 20 },
     setsDetail: { type: [setDetailItemSchema], default: [] },
+    lastSessionSets: { type: [setDetailItemSchema], default: [] },
+    stalledSessionsCount: { type: Number, default: 0, min: 0, max: 20 },
+    oneRmHistory: { type: [oneRmPointSchema], default: [] },
     updatedAtMs: { type: Number, default: 0 },
   },
   { _id: false }
@@ -164,6 +210,9 @@ const workoutHistoryItemSchema = new mongoose.Schema(
     caloriesBurned: { type: Number, default: 0, min: 0, max: 5000 },
     prCount: { type: Number, default: 0, min: 0, max: 30 },
     prHighlights: { type: [String], default: [] },
+    exercises: { type: [sessionExerciseRecordSchema], default: [] },
+    notes: { type: String, default: '', trim: true, maxlength: 300 },
+    updatedAtMs: { type: Number, default: 0 },
     createdAtMs: { type: Number, default: 0 },
   },
   { _id: false }
@@ -271,6 +320,19 @@ const gymProfileSchema = new mongoose.Schema(
     aiChatHistory: {
       type: [aiChatMessageSchema],
       default: [],
+    },
+    gymPreferences: {
+      type: gymPreferencesSchema,
+      default: () => ({}),
+    },
+    deletedWorkoutIds: {
+      type: [String],
+      default: [],
+    },
+    syncRevision: {
+      type: Number,
+      default: 1,
+      min: 1,
     },
     clientUpdatedAt: {
       type: Number,

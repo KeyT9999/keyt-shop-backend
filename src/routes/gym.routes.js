@@ -79,13 +79,16 @@ router.put(
     body('maleCustomDays').optional().isArray({ max: 10 }),
     body('femaleCustomDays').optional().isArray({ max: 10 }),
     body('exerciseLogs').optional().isArray({ max: 100 }),
-    body('workoutHistory').optional().isArray({ max: 60 }),
+    body('workoutHistory').optional().isArray({ max: 90 }),
     body('workoutSetDrafts').optional().isArray({ max: 150 }),
-    body('bodyMetricsHistory').optional().isArray({ max: 24 }),
+    body('bodyMetricsHistory').optional().isArray({ max: 36 }),
     body('userProfile').optional().isObject(),
     body('cycleTracking').optional().isObject(),
     body('exerciseRestrictions').optional().isArray({ max: 40 }),
     body('aiChatHistory').optional().isArray({ max: 25 }),
+    body('gymPreferences').optional().isObject(),
+    body('deletedWorkoutIds').optional().isArray({ max: 90 }),
+    body('expectedRevision').optional().isInt({ min: 0, max: 10000000 }),
     body('clientUpdatedAt').optional().isNumeric(),
   ],
   async (req, res) => {
@@ -109,6 +112,14 @@ router.put(
         message: 'Đã đồng bộ lịch tập và hồ sơ thành công.',
       });
     } catch (error) {
+      if (error?.statusCode === 409 && error?.code === 'SYNC_CONFLICT') {
+        return res.status(409).json({
+          success: false,
+          code: 'SYNC_CONFLICT',
+          message: error.message,
+          data: error.serverProfile,
+        });
+      }
       console.error('❌ [GymAPI][PUT /profile]', {
         flowId,
         userId,
@@ -151,6 +162,8 @@ router.post(
     body('caloriesBurned').optional().isNumeric(),
     body('prCount').optional().isInt({ min: 0, max: 30 }),
     body('prHighlights').optional().isArray({ max: 10 }),
+    body('exercises').optional().isArray({ max: 15 }),
+    body('notes').optional().isString().isLength({ max: 300 }),
     body('exerciseLogs').optional().isArray({ max: 100 }),
   ],
   async (req, res) => {
@@ -182,6 +195,105 @@ router.post(
       return res.status(500).json({
         success: false,
         message: 'Không thể lưu tổng kết buổi tập lên Cloud lúc này.',
+      });
+    }
+  }
+);
+
+/**
+ * PATCH /api/gym/sessions/:sessionId
+ * Edit a saved workout session (title, dateKey, duration, totalVolumeKg, notes) & recompute streak
+ */
+router.patch(
+  '/sessions/:sessionId',
+  ensureGymFeatureEnabled,
+  authenticateToken,
+  [
+    body('dayTitle').optional().isString().trim().isLength({ min: 1, max: 100 }),
+    body('dateKey').optional().isString().matches(/^\d{4}-\d{2}-\d{2}$/),
+    body('durationMinutes').optional().isNumeric(),
+    body('totalVolumeKg').optional().isNumeric(),
+    body('notes').optional().isString().isLength({ max: 300 }),
+  ],
+  async (req, res) => {
+    const flowId = createFlowId();
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Thông tin chỉnh sửa buổi tập không hợp lệ.',
+        errors: errors.array(),
+      });
+    }
+
+    const userId = req.user.id || req.user._id;
+    try {
+      const updatedProfile = await gymService.updateWorkoutSessionByUserId(
+        userId,
+        req.params.sessionId,
+        req.body || {}
+      );
+      if (!updatedProfile) {
+        return res.status(404).json({
+          success: false,
+          message: 'Không tìm thấy buổi tập cần chỉnh sửa.',
+        });
+      }
+      return res.json({
+        success: true,
+        data: updatedProfile,
+        message: 'Đã cập nhật buổi tập thành công.',
+      });
+    } catch (error) {
+      console.error('❌ [GymAPI][PATCH /sessions/:sessionId]', {
+        flowId,
+        userId,
+        error: error.message,
+      });
+      return res.status(500).json({
+        success: false,
+        message: 'Không thể cập nhật buổi tập lúc này.',
+      });
+    }
+  }
+);
+
+/**
+ * DELETE /api/gym/sessions/:sessionId
+ * Soft-delete a saved workout session with tombstone ID so multi-device sync keeps it deleted
+ */
+router.delete(
+  '/sessions/:sessionId',
+  ensureGymFeatureEnabled,
+  authenticateToken,
+  async (req, res) => {
+    const flowId = createFlowId();
+    const userId = req.user.id || req.user._id;
+    try {
+      const updatedProfile = await gymService.deleteWorkoutSessionByUserId(
+        userId,
+        req.params.sessionId
+      );
+      if (!updatedProfile) {
+        return res.status(404).json({
+          success: false,
+          message: 'Không tìm thấy hồ sơ buổi tập.',
+        });
+      }
+      return res.json({
+        success: true,
+        data: updatedProfile,
+        message: 'Đã xóa buổi tập khỏi lịch sử.',
+      });
+    } catch (error) {
+      console.error('❌ [GymAPI][DELETE /sessions/:sessionId]', {
+        flowId,
+        userId,
+        error: error.message,
+      });
+      return res.status(500).json({
+        success: false,
+        message: 'Không thể xóa buổi tập lúc này.',
       });
     }
   }
